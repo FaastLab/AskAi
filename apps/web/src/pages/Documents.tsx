@@ -2,13 +2,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { Sidebar } from "../components/Sidebar";
 import {
+  deleteDocument,
   getConfig,
   getDocumentFileUrl,
+  instantSearch,
   listDocumentCounts,
   listDocuments,
   searchChunks,
   summariseDocument,
   type DocumentRecord,
+  type InstantCounts,
   type PublicConfig,
   type SearchHit,
 } from "../lib/api";
@@ -31,6 +34,7 @@ const CHIPS: { key: string; label: string }[] = [
   { key: "fos-decision", label: "FOS decisions" },
   { key: "uploads", label: "Your uploads" },
 ];
+import { loadAuth } from "../lib/auth";
 import { loadSettings } from "../lib/settings";
 
 type Mode = "browse" | "search";
@@ -70,6 +74,26 @@ export function DocumentsPage() {
     selectedFromUrl ?? null
   );
   const searchAbortRef = useRef<AbortController | null>(null);
+
+  // Live match counts as you type (Typesense, keyword-only, debounced). Powers
+  // the "N matches" hint + makes the regulator chips show match counts while
+  // searching. supported=false on pgvector, so the chips fall back to browse
+  // counts and the hint hides.
+  const [liveCounts, setLiveCounts] = useState<InstantCounts | null>(null);
+  const liveDebounce = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (liveDebounce.current) clearTimeout(liveDebounce.current);
+    if (!query.trim()) {
+      setLiveCounts(null);
+      return;
+    }
+    liveDebounce.current = setTimeout(() => {
+      instantSearch(query).then(setLiveCounts);
+    }, 150);
+    return () => {
+      if (liveDebounce.current) clearTimeout(liveDebounce.current);
+    };
+  }, [query]);
 
   // Load config + document list on mount.
   useEffect(() => {
@@ -293,6 +317,16 @@ export function DocumentsPage() {
               {latencyMs.toFixed(0)} ms
             </div>
           )}
+          {/* Live count as you type (before submitting the full ranked search) */}
+          {mode === "browse" && query.trim() && liveCounts?.supported && (
+            <div className="mt-2 text-xs text-ink-500">
+              <span className="font-semibold text-ink-800">
+                {liveCounts.found.toLocaleString()}
+              </span>{" "}
+              match{liveCounts.found === 1 ? "" : "es"} — press Enter for ranked
+              results
+            </div>
+          )}
         </header>
 
         {/* Category chips — data-driven: 'All' + 'Your uploads' always show;
@@ -300,14 +334,29 @@ export function DocumentsPage() {
             type. Keeps the core industry-agnostic (no empty finance chips on a
             rail/legal tenant). */}
         <div className="border-b border-slate-200 bg-white px-6 py-2 flex items-center gap-2 overflow-x-auto">
+          {/* Filter (which chips EXIST) is driven by browse counts so a chip
+              only shows when the tenant has docs of that type — keeps the core
+              industry-agnostic. The live Typesense facet only changes the NUMBER
+              shown on each chip while a query is active. */}
           {CHIPS.filter(
             (c) =>
               c.key === "all" ||
               c.key === "uploads" ||
               (counts[c.key] ?? 0) > 0,
           ).map((c) => {
-            const count =
-              c.key === "all" ? counts.total ?? 0 : counts[c.key] ?? 0;
+            // While a query is active and Typesense is on, show LIVE match
+            // counts per regulator; otherwise the browse document counts.
+            const liveFacet =
+              query.trim() && liveCounts?.supported
+                ? liveCounts.facets?.doc_type ?? {}
+                : null;
+            const count = liveFacet
+              ? c.key === "all"
+                ? liveCounts!.found
+                : liveFacet[c.key] ?? 0
+              : c.key === "all"
+                ? counts.total ?? 0
+                : counts[c.key] ?? 0;
             const active = activeChip === c.key;
             const disabled = c.key !== "all" && count === 0;
             return (
@@ -354,7 +403,17 @@ export function DocumentsPage() {
               />
             ) : (
               <SearchList
-                groups={hitsByDoc}
+                groups={
+                  // Clicking a regulator chip narrows the grouped results to
+                  // that doc_type (client-side, no re-fetch).
+                  activeChip === "all"
+                    ? hitsByDoc
+                    : hitsByDoc.filter((g) =>
+                        activeChip === "uploads"
+                          ? g.doc?.source_uri.startsWith("upload://")
+                          : g.doc?.doc_type === activeChip,
+                      )
+                }
                 selectedId={selectedId}
                 onSelect={setSelectedId}
               />
@@ -371,6 +430,13 @@ export function DocumentsPage() {
                     ? hits.filter((h) => h.document_id === selectedDoc.id)
                     : []
                 }
+                onDeleted={(id) => {
+                  // Drop the deleted doc from the list, clear the selection,
+                  // and refresh the chip counts so the badges stay accurate.
+                  setDocs((prev) => prev.filter((d) => d.id !== id));
+                  setSelectedId(null);
+                  listDocumentCounts().then(setCounts);
+                }}
               />
             ) : (
               <EmptyDetail />
@@ -522,12 +588,37 @@ function SearchList({
 function DocumentDetail({
   doc,
   searchHits,
+  onDeleted,
 }: {
   doc: DocumentRecord;
   searchHits: SearchHit[];
+  onDeleted: (id: string) => void;
 }) {
   const sourceIsHttp =
     doc.source_uri.startsWith("http://") || doc.source_uri.startsWith("https://");
+
+  // The API only lets a tenant delete its OWN documents (the shared regulator
+  // corpus is protected), so only show Delete for docs this tenant owns.
+  const canDelete = doc.tenant_id === loadAuth()?.user?.tenant_id;
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  async function handleDelete() {
+    if (deleteBusy) return;
+    // Hard delete — confirm first, since chunks + the stored file go too.
+    if (!window.confirm(`Delete "${doc.title}"? This permanently removes the document and its search index.`)) {
+      return;
+    }
+    setDeleteBusy(true);
+    setDeleteError(null);
+    const ok = await deleteDocument(doc.id);
+    setDeleteBusy(false);
+    if (ok) {
+      onDeleted(doc.id);
+    } else {
+      setDeleteError("Could not delete — you can only delete your own documents.");
+    }
+  }
 
   // "View internal copy" mints a fresh signed URL on click rather than
   // pre-fetching on render. The signed token is short-lived (5 min) and
@@ -617,9 +708,34 @@ function DocumentDetail({
         >
           source: {doc.source_uri.length > 60 ? doc.source_uri.slice(0, 57) + "…" : doc.source_uri}
         </span>
+        {canDelete && (
+          <button
+            type="button"
+            onClick={handleDelete}
+            disabled={deleteBusy}
+            className={
+              "ml-auto inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm " +
+              (deleteBusy
+                ? "border-red-200 text-red-400 cursor-wait"
+                : "border-red-300 text-red-700 hover:bg-red-50")
+            }
+            title="Permanently delete this document"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="3 6 5 6 21 6" />
+              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+              <line x1="10" y1="11" x2="10" y2="17" />
+              <line x1="14" y1="11" x2="14" y2="17" />
+            </svg>
+            {deleteBusy ? "Deleting…" : "Delete"}
+          </button>
+        )}
       </div>
       {viewError && (
         <p className="mt-2 text-xs text-red-700">{viewError}</p>
+      )}
+      {deleteError && (
+        <p className="mt-2 text-xs text-red-700">{deleteError}</p>
       )}
 
       {searchHits.length > 0 && (

@@ -36,6 +36,18 @@ class SearchOutcome:
     latency_ms: float
 
 
+def _default_retriever() -> Retriever:
+    """Pick the retrieval backend from settings: 'typesense' routes to Typesense
+    (keyword+vector+facets); anything else keeps the pgvector hybrid path. The
+    Typesense import is lazy so pgvector deployments never load the client."""
+    settings = get_settings()
+    if settings.retriever == "typesense":
+        from faastlab_askai_search.retrievers.typesense import TypesenseRetriever
+
+        return TypesenseRetriever(settings=settings)
+    return HybridRetriever()
+
+
 def _default_confidence(hits: list[RetrievedChunk]) -> float:
     """Average of the top-3 reranker scores, clipped to [0, 1]."""
     if not hits:
@@ -61,7 +73,7 @@ class SearchService:
         # tests, or feedback=False at call time to skip the DB read entirely.
         feedback_store: FeedbackStore | None = None,
     ) -> None:
-        self._retriever = retriever or HybridRetriever()
+        self._retriever = retriever or _default_retriever()
         self._reranker = reranker or get_reranker()  # type: ignore[assignment]
         self._confidence_fn = confidence_fn
         self._retrieve_k = retrieve_k
@@ -161,6 +173,33 @@ class SearchService:
             tenant_ids=tenant_ids, query=query
         )
         return apply_feedback_nudge(hits, signals)
+
+    # ---- Search-as-you-type counts (Typesense only) ---------------------
+
+    async def instant_counts(
+        self,
+        *,
+        tenant_id: UUID,
+        query: str,
+        filters: SearchFilters | None = None,
+        include_public_corpus: bool = True,
+    ) -> dict[str, Any]:
+        """Total match count + facet counts for a (partial) query — the live
+        numbers shown while typing. Only the Typesense backend can do this
+        cheaply; on pgvector it returns supported=False so the UI hides the
+        counter rather than running an expensive query per keystroke."""
+        retriever = self._retriever
+        if not hasattr(retriever, "instant_counts"):
+            return {"found": 0, "facets": {}, "supported": False}
+        tenant_ids: UUID | list[UUID]
+        if include_public_corpus:
+            tenant_ids = await visible_tenant_ids(tenant_id)
+        else:
+            tenant_ids = [tenant_id]
+        found, facets = await retriever.instant_counts(
+            tenant_id=tenant_ids, query=query, filters=filters
+        )
+        return {"found": found, "facets": facets, "supported": True}
 
     # ---- Convenience for the API layer (Phase 6) ------------------------
 

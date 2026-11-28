@@ -119,6 +119,18 @@ class Settings(BaseSettings):
     # None = the SDK default (api.openai.com).
     embeddings_base_url: str | None = None
 
+    # ---- Voice (OpenAI STT/TTS for the chat mic) ----
+    # Audio endpoints are OpenAI-only (no sovereign/GPU routing): the chat mic
+    # transcribes with Whisper and reads answers back with OpenAI TTS, using
+    # openai_api_key against api.openai.com.
+    stt_model: str = "whisper-1"
+    tts_model: str = "gpt-4o-mini-tts"
+    tts_voice: str = "alloy"
+    # Realtime (full-duplex WebRTC voice). Conversational, server-VAD turn-taking;
+    # grounded via a search_documents tool the browser runs against the corpus.
+    realtime_model: str = "gpt-realtime"  # GA model (was the preview id pre-GA)
+    realtime_voice: str = "alloy"  # alloy|ash|ballad|coral|echo|sage|shimmer|verse|marin|cedar
+
     # ---- Reranker ----
     # 'bge'    — local cross-encoder via sentence-transformers + torch (CPU
     #            heavy on a VM). 'cohere' — managed. 'tei' — sovereign: calls
@@ -146,6 +158,25 @@ class Settings(BaseSettings):
     vector_index_type: Literal["hnsw", "ivfflat"] = "hnsw"
     vector_hnsw_m: int = 16
     vector_hnsw_ef_construction: int = 64
+
+    # ---- Retrieval backend ----
+    # Which Retriever serves SearchService. 'hybrid' = today's pgvector vector +
+    # Postgres keyword + RRF (the default — nothing changes). 'typesense' routes
+    # retrieval to Typesense (keyword + vector + native hybrid + facets). The
+    # switch is what keeps the Typesense rollout safe: flip back to 'hybrid' to
+    # instantly revert. Postgres remains the system-of-record either way.
+    retriever: Literal["hybrid", "typesense"] = "hybrid"
+    # Typesense connection (used when retriever='typesense', and for dual-write
+    # indexing). URL includes scheme + port, e.g. http://typesense:8108.
+    typesense_url: str | None = None
+    typesense_api_key: str | None = None
+    # Collection that holds chunks. One shared collection with a tenant_id field
+    # + scoped search keys for isolation (see TypesenseRetriever).
+    typesense_collection: str = "chunks"
+    # Mirror writes into Typesense during ingestion even while retriever='hybrid'
+    # so the index is warm/back-filled before you flip the switch. Best-effort:
+    # a Typesense write failure never breaks ingestion into Postgres.
+    typesense_dual_write: bool = False
 
     # ---- Auth ----
     auth_provider: AuthProvider = "jwt"

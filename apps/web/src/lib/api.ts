@@ -1071,9 +1071,88 @@ export async function getConfig(): Promise<PublicConfig | null> {
   }
 }
 
+// ---- Voice (OpenAI Whisper STT + OpenAI TTS) --------------------------------
+
+/** Send recorded mic audio to Whisper; returns the transcript text. */
+export async function transcribeAudio(blob: Blob): Promise<string> {
+  const form = new FormData();
+  form.append("file", blob, "audio.webm");
+  const r = await fetch("/v1/voice/transcribe", {
+    method: "POST",
+    // No Content-Type — the browser sets the multipart boundary itself.
+    headers: allAuthHeaders(),
+    body: form,
+  });
+  if (!r.ok) throw new Error(`Transcription failed (HTTP ${r.status})`);
+  return ((await r.json()) as { text: string }).text;
+}
+
+/** Mint an OpenAI Realtime ephemeral session (GA: ephemeral key is `value`). */
+export async function getRealtimeSession(
+  role: string | null,
+): Promise<{ value?: string } | null> {
+  const r = await fetch("/v1/voice/realtime-session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...allAuthHeaders() },
+    body: JSON.stringify({ role }),
+  });
+  if (!r.ok) return null;
+  return await r.json();
+}
+
+/** Synthesize `text` with OpenAI TTS; returns an object-URL for an <audio> src. */
+export async function speakText(text: string): Promise<string | null> {
+  const r = await fetch("/v1/voice/speak", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...allAuthHeaders() },
+    body: JSON.stringify({ text }),
+  });
+  if (!r.ok) return null;
+  return URL.createObjectURL(await r.blob());
+}
+
+// ---- Assistant roles (each a named system prompt) --------------------------
+
+export type Role = { slug: string; label: string };
+export type RolesResponse = { roles: Role[]; default_role: string | null };
+
+export async function listRoles(): Promise<RolesResponse> {
+  const r = await fetch("/v1/roles", { headers: allAuthHeaders() });
+  if (!r.ok) return { roles: [], default_role: null };
+  return (await r.json()) as RolesResponse;
+}
+
+export async function createRole(
+  name: string,
+  prompt: string,
+): Promise<RolesResponse> {
+  const r = await fetch("/v1/roles", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...allAuthHeaders() },
+    body: JSON.stringify({ name, prompt }),
+  });
+  if (!r.ok) {
+    const detail = await r.json().catch(() => null);
+    throw new Error(
+      (detail && (detail.detail as string)) || `Create failed (HTTP ${r.status})`,
+    );
+  }
+  return (await r.json()) as RolesResponse;
+}
+
+export async function setDefaultRole(role: string | null): Promise<RolesResponse | null> {
+  const r = await fetch("/v1/roles/default", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", ...allAuthHeaders() },
+    body: JSON.stringify({ role }),
+  });
+  if (!r.ok) return null;
+  return (await r.json()) as RolesResponse;
+}
+
 export async function* streamAsk(
   question: string,
-  opts?: { sessionId?: string | null; includeSuperseded?: boolean; signal?: AbortSignal; rerank?: boolean }
+  opts?: { sessionId?: string | null; includeSuperseded?: boolean; signal?: AbortSignal; rerank?: boolean; role?: string | null }
 ): AsyncGenerator<AskEvent> {
   const queue: AskEvent[] = [];
   let resolve: ((e: AskEvent | null) => void) | null = null;
@@ -1096,6 +1175,7 @@ export async function* streamAsk(
       filters: { include_superseded: opts?.includeSuperseded ?? false },
       stream: true,
       rerank: opts?.rerank ?? true,
+      role: opts?.role ?? null,
     }),
     onmessage(msg) {
       try {
@@ -1352,6 +1432,7 @@ export async function getDocumentFileUrl(id: string): Promise<string | null> {
 export type SearchHit = {
   id: string;            // chunk id
   document_id: string;
+  document_title: string | null;
   content: string;
   section_path: string | null;
   page_number: number | null;
@@ -1368,8 +1449,12 @@ export type SearchResult = {
 /** Hybrid search (vector + BM25 + rerank) — same engine the chat uses. */
 export async function searchChunks(
   query: string,
-  opts?: { k?: number; onlyActive?: boolean; rerank?: boolean }
+  opts?: { k?: number; onlyActive?: boolean; rerank?: boolean; docType?: string }
 ): Promise<SearchResult | null> {
+  const filters: Record<string, unknown> = {
+    only_active: opts?.onlyActive ?? true,
+  };
+  if (opts?.docType) filters.doc_types = [opts.docType];
   const r = await fetch("/v1/search", {
     method: "POST",
     headers: {
@@ -1379,10 +1464,31 @@ export async function searchChunks(
     body: JSON.stringify({
       query,
       k: opts?.k ?? 10,
-      filters: { only_active: opts?.onlyActive ?? true },
+      filters,
       rerank: opts?.rerank ?? true,
     }),
   });
   if (!r.ok) return null;
   return (await r.json()) as SearchResult;
+}
+
+// ---- Search-as-you-type counts (Typesense) ---------------------------------
+
+export type InstantCounts = {
+  found: number;
+  facets: Record<string, Record<string, number>>;
+  supported: boolean; // false on pgvector — hide the live counter
+};
+
+/** Live match-count + doc_type facet counts for the search bar. Cheap
+ * (keyword-only, no documents) — safe to call on every keystroke. */
+export async function instantSearch(
+  q: string,
+  docType?: string,
+): Promise<InstantCounts> {
+  const qs = new URLSearchParams({ q });
+  if (docType) qs.set("doc_type", docType);
+  const r = await fetch(`/v1/search/instant?${qs}`, { headers: allAuthHeaders() });
+  if (!r.ok) return { found: 0, facets: {}, supported: false };
+  return (await r.json()) as InstantCounts;
 }
